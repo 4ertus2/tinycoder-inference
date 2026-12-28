@@ -100,6 +100,11 @@ namespace tinycoder {
         if (!forceCpuForward_ && config_.architecture == ARCH_MUSE_GLIMMER) {
             auto gpuLogits = forwardMuseGpu(tokens, computeAllLogits);
             if (!gpuLogits.empty()) return gpuLogits;
+            // The Muse GPU prefill polls the armed abort predicate; an empty
+            // result after a cancellation is a cooperative stop, not a GPU
+            // fault. Do not fall back to the CPU path (which would allocate a
+            // host K/V cache the size of the requested window).
+            if (abortRequested()) return {};
         }
 
         // A request that would not fit the window is refused before anything

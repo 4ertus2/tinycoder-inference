@@ -109,12 +109,90 @@ TEST(MuseSplitLongPrefillTest, PrefillPastLocalRingUsesGpu) {
     ASSERT_EQ(m.contextPlan().seqLen, 4096u);
     m.clearKVCache();
     const std::vector<int32_t> tokens(2600u, 1);
+    int polls = 0;
+    m.armAbortPredicate([&polls] {
+        ++polls;
+        return false;
+    });
     const auto logits = m.forward(tokens, false);
+    m.armAbortPredicate(nullptr);
     ASSERT_GE(logits.size(), m.config().vocabSize);
     EXPECT_TRUE(m.gpuPathActive());
+    // The shim's abort predicate doubles as the GPU path's prefill-progress
+    // event (native callback.go noteProgress). A Muse GPU prefill that never
+    // polls it lets the gateway's no-token watchdog cancel a healthy long
+    // prompt. At least one chunk must poll it.
+    EXPECT_GT(polls, 0);
     for (uint32_t i = 0; i < m.config().vocabSize; ++i) {
         ASSERT_TRUE(std::isfinite(logits.get(i))) << "logit " << i;
     }
+}
+
+// The per-token decode attention must apply each block's local ring/window. It
+// used to call launchAttentionSplit with the default swa=false/ring=0, so a
+// local block indexed its 2,559-row ring with absolute positions and read far
+// outside its segment once the position passed the ring. Position 65,000 makes
+// that overread tens of MB past the stage allocation, which is an unambiguous
+// CUDA failure instead of silent garbage.
+TEST(MuseSplitTokenTest, DecodePastLocalRingIsSafe) {
+    if (!SharedTestEnv::modelLoaded ||
+        SharedTestEnv::config.architecture != ARCH_MUSE_GLIMMER) {
+        GTEST_SKIP() << "requires a Muse-Glimmer TINYCODER_MODEL_PATH";
+    }
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2) {
+        cudaGetLastError();
+        GTEST_SKIP() << "requires two CUDA devices";
+    }
+    int toOne = 0;
+    int toZero = 0;
+    if (cudaDeviceCanAccessPeer(&toOne, 0, 1) != cudaSuccess ||
+        cudaDeviceCanAccessPeer(&toZero, 1, 0) != cudaSuccess || !toOne || !toZero) {
+        cudaGetLastError();
+        GTEST_SKIP() << "requires peer access between both cards";
+    }
+    cudaSetDevice(0);
+    cudaError_t e0 = cudaDeviceEnablePeerAccess(1, 0);
+    if (e0 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+    cudaSetDevice(1);
+    cudaError_t e1 = cudaDeviceEnablePeerAccess(0, 0);
+    if (e1 == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+    cudaSetDevice(0);
+    ASSERT_TRUE(e0 == cudaSuccess || e0 == cudaErrorPeerAccessAlreadyEnabled);
+    ASSERT_TRUE(e1 == cudaSuccess || e1 == cudaErrorPeerAccessAlreadyEnabled);
+
+    constexpr uint32_t kContext = 65536u;
+    constexpr uint32_t kPos = 65000u;
+    const auto &layers = SharedTestEnv::model->debugGetLayers();
+    const uint32_t nLayers = static_cast<uint32_t>(layers.size());
+    const uint32_t split = nLayers / 2u;
+    Resident R0;
+    Resident R1;
+    std::string err;
+    ASSERT_TRUE(tinycoder::musegpu::build(R0, *SharedTestEnv::model, err, kContext, 0u,
+                                          split, 0u))
+            << err;
+    const uint32_t twins0 = static_cast<uint32_t>(R0.fp16TwinLayers.size());
+    const uint32_t budget = twins0 < 49u ? 49u - twins0 : 0u;
+    ASSERT_TRUE(tinycoder::musegpu::build(R1, *SharedTestEnv::model, err, kContext, split,
+                                          nLayers, budget))
+            << err;
+    std::vector<float> logits(SharedTestEnv::config.vocabSize, 0.0f);
+    const int32_t token = 1;
+    const int rc0 = tinycoder::musegpu::enqueueToken(
+            R0, *SharedTestEnv::model, &token, 1u, kPos, false, nullptr, err, nullptr,
+            true, false, nullptr);
+    const int rc1 = rc0 == 1 ? tinycoder::musegpu::enqueueToken(
+                                       R1, *SharedTestEnv::model, &token, 1u, kPos, false,
+                                       logits.data(), err, nullptr, false, true, R0.dHidden)
+                             : -1;
+    cudaSetDevice(0);
+    tinycoder::musegpu::clear(R0);
+    cudaSetDevice(1);
+    tinycoder::musegpu::clear(R1);
+    cudaSetDevice(0);
+    EXPECT_EQ(rc0, 1) << err;
+    EXPECT_EQ(rc1, 1) << err;
 }
 
 namespace {

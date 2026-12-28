@@ -926,7 +926,7 @@ namespace tinycoder::musegpu {
                 prof.mark("rope store");
                 if (!launchAttentionSplit(R.dQ, kvK, kvV, R.dAttnOut, R.dAttnPart, R.nHeads,
                                           R.nKVHeads, hd, rowStride, posArg, 1u, R.attnScale,
-                                          st, posDev, nullptr)) {
+                                          st, posDev, nullptr, b.swa, R.localWindow, ring)) {
                     err = "attention launch failed";
                     return -1;
                 }
@@ -1028,6 +1028,10 @@ namespace tinycoder::musegpu {
 
         for (uint32_t t = 0; t < n; ++t) {
             const uint32_t p = pos + t;
+            if (m.abortRequested()) {
+                err = "aborted";
+                return -1;
+            }
             const uint32_t tapRowBase = tapDeferred ? t : 0u;
             if (p >= R.maxSeqLen) {
                 err = "position beyond the granted window";
@@ -1166,6 +1170,10 @@ namespace tinycoder::musegpu {
         std::vector<int32_t> hostIds(Resident::mMax);
 
         while (done < n) {
+            if (m.abortRequested()) {
+                err = "aborted";
+                return -1;
+            }
             static const uint32_t chunkCap = [] {
                 const char *e = std::getenv("TINYCODER_MUSE_CHUNK");
                 const uint32_t v = e != nullptr ? static_cast<uint32_t>(std::atoi(e)) : 0u;
@@ -1695,6 +1703,10 @@ namespace tinycoder::musegpu {
         cudaGetDevice(&prev);
         uint32_t done = 0;
         while (done < n) {
+            if (m.abortRequested()) {
+                err = "aborted";
+                return -1;
+            }
             uint32_t m32 = 0;
             if (allLogits)
                 m32 = std::min<uint32_t>(8u, n - done);

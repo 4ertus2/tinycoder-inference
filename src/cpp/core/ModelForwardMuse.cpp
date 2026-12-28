@@ -628,6 +628,7 @@ namespace tinycoder {
                     kvCache_.pos += tokens.size();
                     return logits;
                 }
+                if (abortRequested()) return {};
                 if (std::getenv("TINYCODER_MUSE_DEBUG") != nullptr)
                     std::fprintf(stderr, "[musegpu] split failed, single-card fallback: %s\n",
                                  err.c_str());
@@ -677,6 +678,7 @@ namespace tinycoder {
             kvCache_.pos += tokens.size();
             return logits;
         }
+        if (abortRequested()) return {};
         if (std::getenv("TINYCODER_MUSE_DEBUG") != nullptr)
             std::fprintf(stderr, "[musegpu] path failed: %s\n", err.c_str());
         return {};
