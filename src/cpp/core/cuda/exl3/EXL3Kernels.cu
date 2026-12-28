@@ -42,6 +42,7 @@
 
 #include "EXL3Kernels.hpp"
 #include "gpu/GpuCaps.hpp"
+#include "../gemm/QuantBlocks.cuh"
 
 #ifdef USE_CUDA
 
@@ -527,6 +528,12 @@ namespace tinycoder::exl3gpu {
 
     bool gemmFusedRawLaunch(const void *trellisDev, const void *aF16Dev, float *yDev,
                             uint32_t seqLen, cudaStream_t stream, std::string &err) {
+        // The fused HMMA/WMMA prefill kernel uses ldmatrix + mma.sync
+        // (sm_75+).  On Volta/sm_70 the caller falls back to materialize+cuBLAS.
+        if (tinycoder::gpu::gpuCaps().cc < 750) {
+            err = "EXL3 fused gemm: requires sm_75+ (Volta/sm_70 falls back to materialize+cuBLAS)";
+            return false;
+        }
         Exl3FusedLinear lin;
         {
             std::lock_guard<std::mutex> lk(fusedRegistry().mx);

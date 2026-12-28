@@ -1227,6 +1227,10 @@ namespace tinycoder::gpu {
             return e != nullptr && std::strcmp(e, "old") == 0;
         }();
         if (legacyTypes && (type == 19u || type == 40u)) return false;
+        // The expert MMA kernels use ldmatrix + mma.sync (sm_75+ tensor cores).
+        // On Volta/sm_70 fall back to the float decode path.
+        if (!tinycoder::gpu::supportsInt8Mma(tinycoder::gpu::gpuCaps().cc))
+            return false;
         return type == 16u || type == 17u || type == 19u || type == 22u ||
                type == 40u || type == 42u;
     }

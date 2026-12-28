@@ -225,11 +225,18 @@ __global__ void gemmFusedRawT(const uint16_t *__restrict__ packed, uint32_t K,
 // fallback on sm_80+, which is why it is unreferenced in an sm_86 pass.
 [[maybe_unused]]
 __device__ __forceinline__ void hmma1688(float *d, const uint32_t *a, uint32_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    (void) d;
+    (void) a;
+    (void) b;
+    NO_DEVICE_CODE;
+#else
     asm volatile(
             "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
             "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
             : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
             : "r"(a[0]), "r"(a[1]), "r"(b));
+#endif
 }
 // sm_80+ native width: one m16n8k16 per 16x8x16 tile instead of two
 // m16n8k8.  On Ampere the k16 instruction issues at the same rate as
@@ -259,25 +266,44 @@ __device__ __forceinline__ void hmma16816(float *d, const uint32_t *a,
 // (EXL3_GEMM_H_ACC in exl3_gemm_inner.cuh, which is guarded to sm_86 and
 // reports ~1% of output RMS error at k=4096 -- below quantization noise).
 __device__ __forceinline__ void hmma1688H(uint32_t *d, const uint32_t *a, uint32_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    (void) d;
+    (void) a;
+    (void) b;
+    NO_DEVICE_CODE;
+#else
     asm volatile(
             "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 "
             "{%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
             : "+r"(d[0]), "+r"(d[1])
             : "r"(a[0]), "r"(a[1]), "r"(b));
+#endif
 }
 __device__ __forceinline__ void ldmX4(uint32_t *r, const void *p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    (void) r;
+    (void) p;
+    NO_DEVICE_CODE;
+#else
     const uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(p));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 "
                  "{%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(sa));
+#endif
 }
 __device__ __forceinline__ void ldmX4Trans(uint32_t *r, const void *p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    (void) r;
+    (void) p;
+    NO_DEVICE_CODE;
+#else
     const uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(p));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 "
                  "{%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(sa));
+#endif
 }
 
 // FULL: the host has verified that m covers every m-strip of the block

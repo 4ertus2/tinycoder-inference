@@ -131,6 +131,12 @@ option(TINYCODER_COOP_QUANTIZE "Fused FFN act quantize uses cooperative last-arr
 # Work-stealing chunk size (in tiles) for the fused FFN kernel. 8-12 at 4
 # threads reduces that overhead.
 set(TINYCODER_STEAL_CHUNK "4" CACHE STRING "Fused FFN work-stealing chunk size (tiles)")
+# Experimental Volta (sm_70, e.g. Tesla V100) support.  Volta lacks the
+# int8 tensor-core MMA (mma.m8n8k16.s8, sm_75+) and ldmatrix-based HMMA paths
+# used by the prefill kernels, so this build falls back to dp4a/dequant paths
+# where needed and is intended for bring-up/validation on real V100 hardware.
+# CUDA 13 dropped offline sm_70 compilation; use a CUDA 12.x toolkit.
+option(TINYCODER_EXPERIMENTAL_SM70 "Experimental Volta sm_70 (V100) build; requires CUDA 12.x, prefill uses fallbacks" OFF)
 option(BUILD_TESTS "Build unit tests and benchmarks" ON)
 
 # ---- PIC ----
@@ -223,12 +229,31 @@ function(tc_arch_targetable arch out_var)
     set(_cubin "${_dir}/probe_${arch}.cubin")
     file(WRITE "${_src}" "__global__ void tc_arch_probe() {}\n")
     execute_process(
-        COMMAND "${CMAKE_CUDA_COMPILER}" -arch=sm_${arch} -cubin -o "${_cubin}" "${_src}"
-        RESULT_VARIABLE _rc OUTPUT_QUIET ERROR_QUIET)
+        COMMAND "${CMAKE_CUDA_COMPILER}" -allow-unsupported-compiler -arch=sm_${arch} -cubin -o "${_cubin}" "${_src}"
+        RESULT_VARIABLE _rc OUTPUT_VARIABLE _probe_out ERROR_VARIABLE _probe_err)
     if(_rc EQUAL 0)
         set(_ok TRUE)
     else()
         set(_ok FALSE)
+        # The probe can fail because of a host-compiler incompatibility (e.g.
+        # CUDA 12.8 + gcc-15 on this build host) rather than because the
+        # toolkit lacks the target.  For the experimental sm_70 path, trust the
+        # documented toolkit range (CUDA 9.0..12.x) so a V100 prototype can be
+        # configured on a host whose system compiler is too new for this nvcc.
+        if(arch STREQUAL "70" AND TINYCODER_EXPERIMENTAL_SM70)
+            execute_process(COMMAND "${CMAKE_CUDA_COMPILER}" --version
+                            OUTPUT_VARIABLE _nvcc_ver_text
+                            ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+            string(REGEX MATCH "release ([0-9]+)\\.([0-9]+)" _nvcc_rel "${_nvcc_ver_text}")
+            if(CMAKE_MATCH_1 GREATER_EQUAL 9 AND CMAKE_MATCH_1 LESS 13)
+                set(_ok TRUE)
+                message(STATUS "tinycoder: sm_70 probe failed on this host compiler, "
+                               "but nvcc ${CMAKE_MATCH_1}.${CMAKE_MATCH_2} supports sm_70; "
+                               "accepting for experimental V100 build")
+            endif()
+            unset(_nvcc_ver_text)
+            unset(_nvcc_rel)
+        endif()
     endif()
     set(${_cache} "${_ok}" CACHE INTERNAL "nvcc can target sm_${arch}")
     set(${out_var} "${_ok}" PARENT_SCOPE)
@@ -249,10 +274,14 @@ endfunction()
 if(ENABLE_CUDA AND CMAKE_CUDA_COMPILER AND TINYCODER_USER_CUDA_ARCHITECTURES)
     set(_tc_kept "")
     set(_tc_dropped "")
+    set(_tc_min_probe 75)
+    if(TINYCODER_EXPERIMENTAL_SM70)
+        set(_tc_min_probe 70)
+    endif()
     foreach(_a IN LISTS TINYCODER_USER_CUDA_ARCHITECTURES)
         string(REGEX REPLACE "[-].*$" "" _n "${_a}")
-        if(_n MATCHES "^[0-9]+$" AND _n LESS 75)
-            continue()               # the >= sm_75 rule below warns about these
+        if(_n MATCHES "^[0-9]+$" AND _n LESS ${_tc_min_probe})
+            continue()               # the >= sm_75 (or >= sm_70 experimental) rule below warns
         endif()
         tc_arch_targetable("${_a}" _ok)
         if(_ok)
@@ -261,6 +290,7 @@ if(ENABLE_CUDA AND CMAKE_CUDA_COMPILER AND TINYCODER_USER_CUDA_ARCHITECTURES)
             list(APPEND _tc_dropped "${_a}")
         endif()
     endforeach()
+    unset(_tc_min_probe)
     if(_tc_dropped)
         string(REPLACE ";" ", " _dropped_text "${_tc_dropped}")
         # enable_language() has not run yet, so CMAKE_CUDA_COMPILER_VERSION is
@@ -332,19 +362,24 @@ endif()
 include(${cmake_SOURCE_DIR}/Config.cmake)
 
 if(ENABLE_CUDA AND TINYCODER_USER_CUDA_ARCHITECTURES)
-    # The engine needs sm_75+: the int8 tensor-core GEMM (mma.s8.m8n8k16), the
-    # decode GEMV builtins (__dp4a is sm_61+) and int8GemmAvailable()'s runtime
-    # check all assume it.  A stale cache from an older configure can still
-    # carry something like 52; honouring it produces a wall of "identifier
-    # __dp4a is undefined" errors from nvcc, so drop unsupported entries and
-    # fall back to the shared config's list when none survive.
+    # The engine needs sm_75+ by default: the int8 tensor-core GEMM
+    # (mma.s8.m8n8k16) and ldmatrix-based HMMA prefill kernels assume it.
+    # Experimental sm_70 (Volta/V100) is opt-in: it keeps dp4a decode paths but
+    # falls back where sm_75-only MMA kernels are required.  CUDA 13 dropped
+    # offline sm_70 compilation, so sm_70 builds need a CUDA 12.x toolkit.
     set(_tc_default_archs "${CMAKE_CUDA_ARCHITECTURES}")
     set(_tc_user_archs "")
     set(_tc_arch_kw FALSE)
+    set(_tc_min_arch 75)
+    if(TINYCODER_EXPERIMENTAL_SM70)
+        set(_tc_min_arch 70)
+        message(STATUS "tinycoder: experimental sm_70 (Volta/V100) build enabled; "
+                       "sm_75-only tensor-core prefill kernels will fall back on sm_70")
+    endif()
     foreach(_a IN LISTS TINYCODER_USER_CUDA_ARCHITECTURES)
         string(REGEX REPLACE "[-].*$" "" _n "${_a}")
         if(_n MATCHES "^[0-9]+$")
-            if(_n GREATER_EQUAL 75)
+            if(_n GREATER_EQUAL ${_tc_min_arch})
                 list(APPEND _tc_user_archs "${_a}")
             endif()
         else()
@@ -359,9 +394,9 @@ if(ENABLE_CUDA AND TINYCODER_USER_CUDA_ARCHITECTURES)
     if(_tc_user_archs)
         set(CMAKE_CUDA_ARCHITECTURES "${_tc_user_archs}")
         if(NOT "${_tc_user_archs}" STREQUAL "${TINYCODER_USER_CUDA_ARCHITECTURES}")
-            message(WARNING "tinycoder: dropped CUDA architectures below sm_75 from "
-                            "'${TINYCODER_USER_CUDA_ARCHITECTURES}' (the engine requires "
-                            "sm_75+); using '${CMAKE_CUDA_ARCHITECTURES}'")
+            message(WARNING "tinycoder: dropped CUDA architectures below sm_${_tc_min_arch} from "
+                            "'${TINYCODER_USER_CUDA_ARCHITECTURES}' (enable "
+                            "TINYCODER_EXPERIMENTAL_SM70 for Volta); using '${CMAKE_CUDA_ARCHITECTURES}'")
         else()
             message(STATUS "tinycoder: CUDA architectures from the command line: "
                            "${CMAKE_CUDA_ARCHITECTURES}")
@@ -369,12 +404,13 @@ if(ENABLE_CUDA AND TINYCODER_USER_CUDA_ARCHITECTURES)
     else()
         message(WARNING "tinycoder: CMAKE_CUDA_ARCHITECTURES="
                         "'${TINYCODER_USER_CUDA_ARCHITECTURES}' has no architecture "
-                        ">= sm_75, which this engine requires; using "
+                        ">= sm_${_tc_min_arch}; using "
                         "'${_tc_default_archs}' (delete the stale cache entry or pass "
-                        "-DCMAKE_CUDA_ARCHITECTURES=75;80;86)")
+                        "-DCMAKE_CUDA_ARCHITECTURES=75;80;86, or 70 with TINYCODER_EXPERIMENTAL_SM70=ON)")
     endif()
     unset(_tc_user_archs)
     unset(_tc_default_archs)
+    unset(_tc_min_arch)
 endif()
 
 # Optional native architecture for the GPU in this build machine.  The shared
@@ -390,7 +426,11 @@ set(TINYCODER_NATIVE_ARCH "" CACHE STRING
 if(ENABLE_CUDA AND TINYCODER_NATIVE_ARCH)
     string(REGEX REPLACE "[-].*$" "" _tc_native "${TINYCODER_NATIVE_ARCH}")
     tc_arch_targetable("${_tc_native}" _tc_native_ok)
-    if(_tc_native MATCHES "^[0-9]+$" AND _tc_native GREATER_EQUAL 75 AND _tc_native_ok)
+    set(_tc_native_min_arch 75)
+    if(TINYCODER_EXPERIMENTAL_SM70)
+        set(_tc_native_min_arch 70)
+    endif()
+    if(_tc_native MATCHES "^[0-9]+$" AND _tc_native GREATER_EQUAL ${_tc_native_min_arch} AND _tc_native_ok)
         list(FIND CMAKE_CUDA_ARCHITECTURES "${_tc_native}" _tc_native_idx)
         if(_tc_native_idx EQUAL -1)
             list(APPEND CMAKE_CUDA_ARCHITECTURES "${_tc_native}")
@@ -403,13 +443,14 @@ if(ENABLE_CUDA AND TINYCODER_NATIVE_ARCH)
     else()
         tc_arch_min_toolkit("${_tc_native}" _tc_native_min)
         message(WARNING "tinycoder: TINYCODER_NATIVE_ARCH='${TINYCODER_NATIVE_ARCH}' "
-                        "is not a compute capability >= 75 this toolkit can target"
+                        "is not a supported compute capability for this build"
                         "${_tc_native_min}; ignored (sm_${_tc_native} needs CUDA >= "
-                        "${_tc_native_min})")
+                        "${_tc_native_min}, and sm_${_tc_native_min_arch}+ unless TINYCODER_EXPERIMENTAL_SM70=ON)")
         unset(_tc_native_min)
     endif()
     unset(_tc_native)
     unset(_tc_native_idx)
+    unset(_tc_native_min_arch)
 endif()
 
 # The shared Config.cmake requests CUDA C++20 unconditionally. CMake only knows

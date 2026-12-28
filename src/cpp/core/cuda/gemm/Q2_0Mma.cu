@@ -468,6 +468,10 @@ namespace tinycoder::gpu {
                                     uint32_t nExperts, void *stream,
                                     bool quantize) {
         if (w == nullptr || x == nullptr || out == nullptr) return false;
+        // This kernel uses ldmatrix + mma.sync (sm_75+ tensor cores).  On
+        // Volta/sm_70 the caller must fall back to the float decode path.
+        if (!tinycoder::gpu::supportsInt8Mma(tinycoder::gpu::gpuCaps().cc))
+            return false;
         // `counts[e]` live rows of expert e start at row off[e] of the gathered
         // activation/output arrays; the packed Q8_1 scratch is nSlots rows
         // (nExperts*capacity padded, m*nUsed compact).
