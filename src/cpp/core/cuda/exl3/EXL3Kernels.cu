@@ -528,10 +528,18 @@ namespace tinycoder::exl3gpu {
 
     bool gemmFusedRawLaunch(const void *trellisDev, const void *aF16Dev, float *yDev,
                             uint32_t seqLen, cudaStream_t stream, std::string &err) {
-        // The fused HMMA/WMMA prefill kernel uses ldmatrix + mma.sync
-        // (sm_75+).  On Volta/sm_70 the caller falls back to materialize+cuBLAS.
-        if (tinycoder::gpu::gpuCaps().cc < 750) {
-            err = "EXL3 fused gemm: requires sm_75+ (Volta/sm_70 falls back to materialize+cuBLAS)";
+        // The fused HMMA kernel uses ldmatrix + mma.sync (sm_75+).  On Volta/sm_70
+        // there is no ldmatrix/int8 MMA, but the WMMA (no-ldmatrix) path is valid;
+        // it is opt-in because it is unvalidated on real V100 hardware.
+        const int cc = tinycoder::gpu::gpuCaps().cc;
+        const bool voltaWmma =
+#ifdef TINYCODER_EXL3_VOLTA_WMMA
+                (cc >= 700 && cc < 750);
+#else
+                false;
+#endif
+        if (cc < 750 && !voltaWmma) {
+            err = "EXL3 fused gemm: requires sm_75+ (Volta/sm_70 falls back to materialize+cuBLAS; set -DTINYCODER_EXL3_VOLTA_WMMA=ON to try WMMA)";
             return false;
         }
         Exl3FusedLinear lin;
@@ -583,9 +591,11 @@ namespace tinycoder::exl3gpu {
         // rest are the measurement variants.  AREAD picks A from global
         // registers (0) or through shared memory + ldmatrix (1).
 #define EXL3_HMMA_TRY(NAME, W, ML, NT, KC, AR)                              \
-    if (le == cudaSuccess && cfg == NAME)                                   \
-    le = launchFusedHmma<W, ML, NT, KC, true, AR>(trellis, lin, aF16, yDev, \
-                                                  seqLen, stream)
+    if (le == cudaSuccess && cfg == NAME) {                                 \
+        if (cc < 750) { err = "EXL3 fused gemm: hmma config requires sm_75+"; return false; } \
+        le = launchFusedHmma<W, ML, NT, KC, true, AR>(trellis, lin, aF16, yDev, \
+                                                  seqLen, stream);          \
+    }
         // One block covers rows(16*W*ML) x cols(16*NT).  With A read straight
         // from global, per-forward A traffic is inversely proportional to the
         // column span and trellis decode amplification inversely proportional to
@@ -605,14 +615,23 @@ namespace tinycoder::exl3gpu {
         // masters already fit well under the 128-register/2-block budget are
         // instantiated here.
 #define EXL3_HMMA_TRYH(NAME, W, ML, NT, KC)                                \
-    if (le == cudaSuccess && cfg == NAME)                                  \
-    le = launchFusedHmma<W, ML, NT, KC, true, 0, true>(trellis, lin, aF16, \
-                                                       yDev, seqLen, stream)
+    if (le == cudaSuccess && cfg == NAME) {                                 \
+        if (cc < 750) { err = "EXL3 fused gemm: hmma config requires sm_75+"; return false; } \
+        le = launchFusedHmma<W, ML, NT, KC, true, 0, true>(trellis, lin, aF16, \
+                                                       yDev, seqLen, stream); \
+    }
         EXL3_HMMA_TRYH("hmmaH1", 8, 1, 4, 4);// 128 x 64, 32+16 acc regs
         EXL3_HMMA_TRYH("hmmaH2", 8, 2, 2, 4);// 256 x 32, 32+16 acc regs
         EXL3_HMMA_TRYH("hmmaH3", 8, 1, 8, 4);// 128 x128, 64+32 acc regs
 #undef EXL3_HMMA_TRYH
         if (le == cudaSuccess && cfg.empty()) {
+            if (voltaWmma) {
+                // Volta/sm_70: no ldmatrix and no m16n8k8 HMMA path in this
+                // kernel; use the WMMA-only fused kernel (tensor cores, no
+                // ldmatrix). Experimental - validate on real V100 hardware.
+                le = launchFusedRaw<8, 1, 4, true>(trellis, lin, tilesN, aF16, yDev,
+                                                   seqLen, stream);
+            } else
             // Default: the fastest measured shape, narrowed when n is too short
             // for the block's column span (n % 16 == 0 is guaranteed above).
             // The native mma.sync shapes beat their wmma predecessors on every

@@ -137,6 +137,12 @@ set(TINYCODER_STEAL_CHUNK "4" CACHE STRING "Fused FFN work-stealing chunk size (
 # where needed and is intended for bring-up/validation on real V100 hardware.
 # CUDA 13 dropped offline sm_70 compilation; use a CUDA 12.x toolkit.
 option(TINYCODER_EXPERIMENTAL_SM70 "Experimental Volta sm_70 (V100) build; requires CUDA 12.x, prefill uses fallbacks" OFF)
+# Experimental EXL3 fused prefill on Volta (sm_70) via the WMMA (no-ldmatrix)
+# path.  sm_75+ keeps the ldmatrix+mma.sync HMMA kernel; sm_70 has no ldmatrix
+# and no int8 MMA, but WMMA m16n16k16 is supported, so this enables the
+# WMMA-only fused EXL3 GEMM as an alternative to materialize+cuBLAS.  Needs
+# real V100 validation before treating numbers as trustworthy.
+option(TINYCODER_EXL3_VOLTA_WMMA "Experimental EXL3 fused WMMA prefill on Volta sm_70 (no ldmatrix); requires TINYCODER_EXPERIMENTAL_SM70" OFF)
 option(BUILD_TESTS "Build unit tests and benchmarks" ON)
 
 # ---- PIC ----
@@ -648,6 +654,10 @@ endif()
 # Build the engine core once; tests and the extension addon both link this
 # target.
 add_library(tinycoder_core STATIC ${TINYCODER_CORE_SOURCES})
+if(TINYCODER_EXL3_VOLTA_WMMA)
+    target_compile_definitions(tinycoder_core PRIVATE TINYCODER_EXL3_VOLTA_WMMA=1)
+    message(STATUS "tinycoder: experimental EXL3 Volta WMMA fused prefill enabled")
+endif()
 
 target_include_directories(tinycoder_core
     PUBLIC
