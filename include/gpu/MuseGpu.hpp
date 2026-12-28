@@ -38,6 +38,28 @@ namespace tinycoder::musegpu {
     /// True when a CUDA device is present and TINYCODER_MUSE_GPU is not "0".
     bool available();
 
+    /// Fill one target stage's K/V row layout. `swaPattern` is the model's
+    /// per-layer local/global pattern and is indexed by the ABSOLUTE layer
+    /// (`layerBase + stage-local index`): in a two-card split, stage 1 starts
+    /// at layer 26, so its block 0 is not the model's layer 0.
+    inline uint32_t computeKvSlotRows(const std::vector<bool> &swaPattern,
+                                      uint32_t nLayers, uint32_t layerBase,
+                                      uint32_t maxSeqLen, uint32_t localRing,
+                                      std::vector<uint32_t> &slotRows,
+                                      std::vector<uint32_t> &slotOffsets) {
+        slotRows.assign(nLayers, 0);
+        slotOffsets.assign(nLayers, 0);
+        uint32_t total = 0;
+        for (uint32_t l = 0; l < nLayers; ++l) {
+            const uint32_t layer = layerBase + l;
+            const bool swa = layer < swaPattern.size() && swaPattern[layer];
+            slotRows[l] = swa ? localRing : maxSeqLen;
+            slotOffsets[l] = total;
+            total += slotRows[l];
+        }
+        return total;
+    }
+
     /// Release the process-wide Muse GPU state owned by `m` (single-card or
     /// split target, DFlash drafter). Called from Model destruction when the
     /// server unloads a model, so its VRAM is not leaked into the next model.

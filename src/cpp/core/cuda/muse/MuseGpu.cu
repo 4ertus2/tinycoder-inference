@@ -326,19 +326,9 @@ namespace tinycoder::musegpu {
         R.localWindow = cfg.slidingWindow;
         R.localRing = R.localWindow != 0 ? R.localWindow + Resident::mMax - 1u
                                          : R.maxSeqLen;
-        R.nKvSlots = 0;
-        R.layerSlotRows.resize(R.nLayers);
-        R.layerSlotOffset.resize(R.nLayers);
-        {
-            uint64_t totalRows = 0;
-            for (uint32_t l = 0; l < R.nLayers; ++l) {
-                const bool swa = l < cfg.swaPattern.size() && cfg.swaPattern[l] != 0;
-                R.layerSlotRows[l] = swa ? R.localRing : R.maxSeqLen;
-                R.layerSlotOffset[l] = static_cast<uint32_t>(totalRows);
-                totalRows += R.layerSlotRows[l];
-            }
-            R.nKvSlots = static_cast<uint32_t>(totalRows);
-        }
+        R.nKvSlots = computeKvSlotRows(cfg.swaPattern, R.nLayers, R.layerBase,
+                                       R.maxSeqLen, R.localRing, R.layerSlotRows,
+                                       R.layerSlotOffset);
         R.headDimMax = cfg.headDim;
 
         cudaStream_t st = nullptr;

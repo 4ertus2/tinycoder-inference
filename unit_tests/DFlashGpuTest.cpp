@@ -54,6 +54,69 @@ using tinycoder::Model;
 using tinycoder::musegpu::Resident;
 using tinycoder::musegpu::TapSink;
 
+// The split stages share one layout helper. Its local/global decision must use
+// the absolute layer (26..51 on stage 1), not the stage-local block index:
+// indexing the pattern at 0 turns absolute layer 27 into a local ring while
+// the block's attention is global, so a prompt past that ring reads another
+// layer's K/V or runs off the allocation.
+TEST(MuseKvSlotMapTest, SplitStageIndexesPatternByAbsoluteLayer) {
+    std::vector<bool> pattern;
+    for (uint32_t layer = 0; layer < 52; ++layer) {
+        pattern.push_back((layer % 4u) != 3u);
+    }
+    const uint32_t maxSeqLen = 4096u;
+    const uint32_t localRing = 2048u + 512u - 1u;
+    std::vector<uint32_t> rows;
+    std::vector<uint32_t> offsets;
+    const uint32_t total = tinycoder::musegpu::computeKvSlotRows(
+            pattern, 26u, 26u, maxSeqLen, localRing, rows, offsets);
+    ASSERT_EQ(rows.size(), 26u);
+    ASSERT_EQ(offsets.size(), 26u);
+    uint32_t expectedTotal = 0;
+    for (uint32_t l = 0; l < 26; ++l) {
+        const uint32_t layer = 26u + l;
+        const bool local = (layer % 4u) != 3u;
+        EXPECT_EQ(rows[l], local ? localRing : maxSeqLen)
+                << "stage-local block " << l << " (absolute layer " << layer << ")";
+        EXPECT_EQ(offsets[l], expectedTotal) << "stage-local block " << l;
+        expectedTotal += rows[l];
+    }
+    EXPECT_EQ(total, expectedTotal);
+}
+
+// End-to-end guard for the stage-1 layout: a split target whose prefill crosses
+// the 2,559-row local ring (2048 window + 512-row chunk - 1) used to read past
+// absolute layer 51's undersized K/V segment and drop the request to the CPU.
+TEST(MuseSplitLongPrefillTest, PrefillPastLocalRingUsesGpu) {
+    if (!SharedTestEnv::modelLoaded ||
+        SharedTestEnv::config.architecture != ARCH_MUSE_GLIMMER) {
+        GTEST_SKIP() << "requires a Muse-Glimmer TINYCODER_MODEL_PATH";
+    }
+    tinycoder::Model m;
+    ASSERT_TRUE(m.setContextLength(4096));
+    const char *prev = std::getenv("TINYCODER_GPUS");
+    const bool hadPrev = prev != nullptr;
+    const std::string prevVal = hadPrev ? prev : std::string();
+    ::setenv("TINYCODER_GPUS", "2", 1);
+    std::string err;
+    const bool loaded = m.load(SharedTestEnv::modelPath, &err);
+    if (hadPrev) {
+        ::setenv("TINYCODER_GPUS", prevVal.c_str(), 1);
+    } else {
+        ::unsetenv("TINYCODER_GPUS");
+    }
+    ASSERT_TRUE(loaded) << err;
+    ASSERT_EQ(m.contextPlan().seqLen, 4096u);
+    m.clearKVCache();
+    const std::vector<int32_t> tokens(2600u, 1);
+    const auto logits = m.forward(tokens, false);
+    ASSERT_GE(logits.size(), m.config().vocabSize);
+    EXPECT_TRUE(m.gpuPathActive());
+    for (uint32_t i = 0; i < m.config().vocabSize; ++i) {
+        ASSERT_TRUE(std::isfinite(logits.get(i))) << "logit " << i;
+    }
+}
+
 namespace {
 
     const std::array<uint32_t, 5> kMuseTaps = {2, 14, 26, 38, 50};
