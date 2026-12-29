@@ -45,6 +45,7 @@
 #include "gpu/GpuCaps.hpp"
 #ifdef USE_CUDA
 #include "Int8Gemm.hpp"
+#include "gpu/InklingKernels.hpp"
 #endif
 
 using tinycoder::gpu::ArchPolicy;
@@ -244,6 +245,27 @@ TEST(GpuArchPolicyTest, GemmDispatchAgreesWithThePolicyTableForTheFakeDevice) {
                 << cc;
         EXPECT_EQ(tinycoder::gpu::int8GemmIsSm86(), cc == 860) << cc;
     }
+    unsetenv("TINYCODER_FAKE_CC");
+    resetGpuCapsForTest();
+}
+
+TEST(GpuArchPolicyTest, VoltaSm70UsesFallbacksForSm75OnlyMmaPaths) {
+    // V100 has FP16 tensor cores and dp4a, but no int8 MMA and no ldmatrix.
+    // The sm_75-only int8 MMA / Q2_0 grouped MMA / Inkling grouped-MMA entry
+    // points must refuse cleanly on cc=700 so callers take dp4a/float
+    // fallbacks; a wrongly enabled path would trap in NO_DEVICE_CODE.
+    setenv("TINYCODER_FAKE_CC", "700", 1);
+    resetGpuCapsForTest();
+    EXPECT_FALSE(tinycoder::gpu::int8GemmAvailable());
+    for (uint32_t type: {16u, 17u, 19u, 22u, 40u, 42u})
+        EXPECT_FALSE(tinycoder::gpu::inklingExpertMmaSupported(type)) << type;
+    // Use non-null placeholders: the arch check is before any buffer access or
+    // CUDA allocation, so no device memory is dereferenced.
+    const char dummy = 0;
+    EXPECT_FALSE(tinycoder::gpu::int8GemmQ2_0GroupedOffsets(
+            &dummy, reinterpret_cast<const float *>(&dummy),
+            reinterpret_cast<float *>(const_cast<char *>(&dummy)),
+            nullptr, nullptr, 0u, 0u, 0u, 0u, nullptr));
     unsetenv("TINYCODER_FAKE_CC");
     resetGpuCapsForTest();
 }
